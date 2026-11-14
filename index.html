@@ -3208,7 +3208,8 @@ const airtableImages = {};
 
 /* Cache de URLs que ya sabemos que funcionan — evita parpadeo del SVG */
 const KNOWN_URLS_KEY = 'vant_known_urls';
-const CACHE_VERSION  = '20260616';
+/* 20261114: borrar URLs de Airtable caducadas que se guardaron en visitas anteriores */
+const CACHE_VERSION  = '20261114';
 if(localStorage.getItem('vant_cache_v') !== CACHE_VERSION){
   localStorage.removeItem(KNOWN_URLS_KEY);
   localStorage.setItem('vant_cache_v', CACHE_VERSION);
@@ -3266,6 +3267,29 @@ function bottleHTML(p, eager){
   </div>`;
 }
 
+/* URLs de foto que ya fallaron en esta visita: no se vuelven a intentar */
+const fotosFallidas = new Set();
+
+/* Una foto conocida ha fallado: olvidarla y probar las demás opciones
+   (foto del Worker → archivos locales de assets/products → frasco dibujado) */
+function reintentarFoto(host, slug){
+  const img = host.querySelector('img.prod-img');
+  if(!img) return;
+  const mala = img.getAttribute('src');
+  if(mala) fotosFallidas.add(mala);
+  if(lastWorkingUrl[slug] === mala){
+    delete lastWorkingUrl[slug];
+    try { localStorage.setItem(KNOWN_URLS_KEY, JSON.stringify(lastWorkingUrl)); } catch(_){}
+  }
+  img.onerror = null;
+  img.onload  = null;
+  img._conRespaldo = false;
+  img.removeAttribute('src');
+  img.style.opacity = '0';
+  host.classList.remove('has-image');
+  bindBottleImages();
+}
+
 /* Después de cada render, intenta cargar la primera URL que funcione.
    Cachea la URL ganadora en lastWorkingUrl (localStorage) para que en
    renders posteriores el <img> ya tenga src y no flashee el SVG. */
@@ -3277,10 +3301,16 @@ function bindBottleImages(){
     const product = products.find(p => p.slug === slug);
     if(!product) return;
 
-    /* Si ya tiene src (bottleHTML lo puso porque conocíamos la URL), salimos */
+    /* Si ya tiene src (bottleHTML lo puso porque conocíamos la URL), salimos…
+       pero si esa URL falla, se prueba la siguiente opción en vez de dejar un hueco */
     if(img.getAttribute('src')){
+      if(img.complete && img.naturalWidth === 0){ reintentarFoto(host, slug); return; }
       host.classList.add('has-image');
       img.style.opacity = '1';
+      if(!img._conRespaldo){
+        img._conRespaldo = true;
+        img.onerror = () => reintentarFoto(host, slug);
+      }
       return;
     }
 
@@ -3288,7 +3318,7 @@ function bindBottleImages(){
     img.onload = null;
     img.onerror = null;
 
-    const urls = imgCandidates(product);
+    const urls = imgCandidates(product).filter(u => !fotosFallidas.has(u));
     if(urls.length === 0){ img.style.display = 'none'; return; }
 
     let idx = 0;
@@ -4905,7 +4935,7 @@ async function syncAirtableImages(){
     newSlugs.forEach(slug => {
       delete lastWorkingUrl[slug];
       const url = airtableImages[slug];
-      if(!url) return;
+      if(!url || fotosFallidas.has(url)) return;
       const host = document.querySelector(`.bottle-host[data-slug="${CSS.escape(slug)}"]`);
       if(!host) return;
       const img = host.querySelector('img.prod-img');
@@ -4924,11 +4954,8 @@ async function syncAirtableImages(){
         knownImageSlugs.add(slug);
         try { localStorage.setItem(KNOWN_URLS_KEY, JSON.stringify(lastWorkingUrl)); } catch(_){}
       };
-      img.onerror = () => {
-        img.removeAttribute('src');
-        img.style.opacity = '0';
-        img.style.display = 'none';
-      };
+      /* Si la foto del Worker falla, probar las fotos locales (no esconderla) */
+      img.onerror = () => reintentarFoto(host, slug);
       img.src = url;
     });
     /* bindBottleImages para cualquier producto no cubierto arriba */

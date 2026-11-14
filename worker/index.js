@@ -1,30 +1,35 @@
 /**
- * Vant Store · Cloudflare Worker  (v2 — hardened)
+ * Vant Store · Cloudflare Worker  (v3 — catálogo persistente)
  * =============================================================
- * Reemplaza el webhook de n8n: llama a Airtable directamente y
- * devuelve los productos al navegador.
+ * Sirve el catálogo de Airtable a la web SIN llamar a Airtable en cada visita.
  *
- * Cambios v2:
- *   ✅ Bloquea requests SIN header Origin (antes pasaban libres)
- *   ✅ Devuelve el Origin validado en Access-Control-Allow-Origin
- *      en lugar del comodín '*' (antes contradecía la validación)
- *   ✅ Añade Vary: Origin para que caches sirvan la respuesta correcta
- *   ✅ Añade X-Content-Type-Options y Access-Control-Max-Age
- *   ✅ Lista blanca extendida: www, subdominio preview de Pages, localhost
- *   ✅ Límite de 60 peticiones/minuto por IP → 429 (binding LIMITADOR)
- *   ✅ Caché de 30 s del catálogo: memoria + Cache API del centro de datos
- *      (cabecera X-Cache: HIT / HIT-COLO / MISS). Errores nunca se guardan.
- *   ✅ /img/<ID_Producto>: foto pública con URL estable (caché 1 día),
- *      para Schema.org / Google Merchant. No exige Origin.
+ * Por qué: el plan gratis de Airtable permite ~1.000 peticiones/mes. En
+ * noviembre de 2026 se agotaron y la web se quedó sin datos ni fotos.
  *
- * Variables de entorno (Secrets):
- *   AIRTABLE_TOKEN  — Personal Access Token de Airtable
- * Bindings (wrangler.toml):
- *   LIMITADOR       — Rate Limiting de Workers (60 req / 60 s)
+ * Cómo funciona:
+ *   - El catálogo y las fotos se guardan en Cloudflare KV (VANT_DATOS).
+ *   - Las visitas leen siempre de KV (+ memoria 60 s). Nunca de Airtable.
+ *   - Cada 2 h (cron) se refresca desde Airtable: 2 peticiones (≈720/mes).
+ *   - /refrescar?clave=… fuerza un refresco (máx. 1 cada 10 min).
+ *   - Si Airtable falla, se sigue sirviendo la última copia buena.
+ *   - Fotos: se descargan al refrescar y se sirven en /img/<ID>?v=<adjunto>,
+ *     URL estable (las de Airtable caducan a las ~2 h).
+ *
+ * Seguridad (v2): catálogo solo con Origin autorizado, CORS con origen
+ * validado, Vary: Origin, nosniff, límite aproximado 60 req/min/IP.
+ *
+ * Secrets: AIRTABLE_TOKEN, REFRESH_KEY
+ * Bindings: VANT_DATOS (KV), LIMITADOR (rate limit)
  */
 
 const AIRTABLE_BASE  = 'appkHx2y58OuG1UuF';
 const AIRTABLE_TABLE = 'Productos_Ofertas';
+const WORKER_URL     = 'https://vant-productos.paulojimenezsalambay.workers.dev';
+
+const MEM_TTL_MS          = 60 * 1000;        /* catálogo en memoria */
+const REFRESCO_MIN_MS     = 10 * 60 * 1000;   /* refresco manual: 1 cada 10 min */
+const MAX_FOTOS_POR_PASO  = 40;               /* plan gratis: 50 subpeticiones */
+const HOSTS_FOTOS = /(^|\.)airtableusercontent\.com$|^dl\.airtable\.com$/i;
 
 /* Orígenes autorizados exactos */
 const ALLOWED_ORIGINS = [
@@ -46,16 +51,18 @@ function isAllowedOrigin(origin) {
   return ALLOWED_ORIGIN_PATTERNS.some(re => re.test(origin));
 }
 
+/* Catálogo en memoria de la instancia */
+let MEM = { body: null, ts: 0, fecha: 0 };
+
 export default {
   async fetch(request, env, ctx) {
     const origin  = request.headers.get('Origin') || '';
     const allowed = isAllowedOrigin(origin);
+    const url     = new URL(request.url);
 
     /* ── CORS preflight ── */
     if (request.method === 'OPTIONS') {
-      if (!allowed) {
-        return new Response(null, { status: 403 });
-      }
+      if (!allowed) return new Response(null, { status: 403 });
       return corsResponse(null, 204, 'text/plain', origin);
     }
 
@@ -64,148 +71,200 @@ export default {
       return corsResponse('Method not allowed', 405, 'text/plain', origin);
     }
 
-    /* ── Fotos públicas con URL estable: /img/<ID_Producto>
-          Para Google (Schema.org) y redes: las URLs de Airtable caducan,
-          estas no. No requiere Origin (las imágenes son públicas). ── */
-    const mImg = new URL(request.url).pathname.match(/^\/img\/([a-z0-9-]{1,40})(?:\.(?:jpg|jpeg|png|webp))?$/i);
+    /* ── Fotos públicas: /img/<ID_Producto>[?v=<adjunto>] (sin Origin) ── */
+    const mImg = url.pathname.match(/^\/img\/([a-z0-9-]{1,40})(?:\.(?:jpg|jpeg|png|webp))?$/i);
     if (mImg) {
-      try {
-        return await servirImagen(mImg[1].toLowerCase(), request, env, ctx);
-      } catch (e) {
-        return new Response('Error', { status: 502, headers: { 'Cache-Control': 'no-store' } });
-      }
+      try { return await servirImagen(mImg[1].toLowerCase(), request, env, ctx); }
+      catch (e) { return new Response('Error', { status: 502, headers: { 'Cache-Control': 'no-store' } }); }
     }
 
-    /* ── BLOQUEO: toda petición sin Origin válido ── */
+    /* ── Refresco manual para el dueño: /refrescar?clave=… ── */
+    if (url.pathname === '/refrescar') {
+      return refrescoManual(url, env);
+    }
+
+    /* ── BLOQUEO: catálogo solo con Origin válido ── */
     if (!allowed) {
       return new Response(JSON.stringify({ error: 'Forbidden' }), {
         status: 403,
-        headers: {
-          'Content-Type':           'application/json',
-          'X-Content-Type-Options': 'nosniff',
-        }
+        headers: { 'Content-Type': 'application/json', 'X-Content-Type-Options': 'nosniff' }
       });
     }
 
-    /* ── LÍMITE: 60 peticiones/minuto por IP (binding LIMITADOR) ── */
+    /* ── LÍMITE: 60 peticiones/minuto por IP (aproximado) ── */
     if (env.LIMITADOR) {
       const ip = request.headers.get('CF-Connecting-IP') || 'sin-ip';
-      const { success } = await env.LIMITADOR.limit({ key: ip });      if (!success) {
-        const r = corsResponse(
-          JSON.stringify({ error: 'Demasiadas peticiones, inténtalo en un minuto' }),
-          429, 'application/json', origin
-        );
+      const { success } = await env.LIMITADOR.limit({ key: ip });
+      if (!success) {
+        const r = corsResponse(JSON.stringify({ error: 'Demasiadas peticiones, inténtalo en un minuto' }),
+          429, 'application/json', origin);
         r.headers.set('Retry-After', '60');
         return r;
       }
     }
 
-    if (!env.AIRTABLE_TOKEN) {
-      return corsResponse(
-        JSON.stringify({ error: 'Worker no configurado: falta AIRTABLE_TOKEN' }),
-        500, 'application/json', origin
-      );
-    }
-
-    /* ── 1.er nivel, caché en memoria: si el catálogo tiene menos de CACHE_TTL_MS, no se
-          vuelve a pedir a Airtable. Las peticiones simultáneas comparten la
-          misma consulta en curso. Los errores no se guardan. ── */
-    const ahora = Date.now();
-    if (CACHE.body && ahora - CACHE.ts < CACHE_TTL_MS) {
-      return conCache(corsResponse(CACHE.body, 200, 'application/json', origin), 'HIT');
-    }
-
-    /* 2.º nivel: caché compartida del centro de datos (Cache API) */
-    const claveCache = new Request(new URL('/__catalogo_cache', request.url).toString());
-    let cacheCompartida = null;
-    try { cacheCompartida = caches.default; } catch (_) {}
-    if (cacheCompartida) {
-      try {
-        const guardada = await cacheCompartida.match(claveCache);
-        if (guardada) {
-          const body = await guardada.text();
-          /* Conservar la hora real de la consulta a Airtable: así el dato
-             nunca tiene más de CACHE_TTL_MS en total, sume los niveles que sume */
-          const ts = Number(guardada.headers.get('X-Guardado')) || ahora;
-          CACHE = { body, ts };
-          return conCache(corsResponse(body, 200, 'application/json', origin), 'HIT-COLO');
-        }
-      } catch (_) {}
-    }
-
+    /* ── Catálogo: memoria → KV. Nunca Airtable desde una visita. ── */
     try {
-      if (!EN_CURSO) {
-        EN_CURSO = cargarCatalogo(env).finally(() => { EN_CURSO = null; });
+      const ahora = Date.now();
+      let estado = 'MEM';
+      if (!MEM.body || ahora - MEM.ts > MEM_TTL_MS) {
+        const { value, metadata } = await env.VANT_DATOS.getWithMetadata('catalogo');
+        if (!value) {
+          return corsResponse(JSON.stringify({ error: 'Catálogo aún no disponible' }), 503, 'application/json', origin);
+        }
+        MEM = { body: value, ts: ahora, fecha: (metadata && metadata.ts) || 0 };
+        estado = 'KV';
       }
-      const body = await EN_CURSO;
-      const ts = Date.now();
-      CACHE = { body, ts };
-      if (cacheCompartida) {
-        const paraGuardar = new Response(body, {
-          headers: {
-            'Content-Type':  'application/json',
-            'Cache-Control': `public, max-age=${CACHE_TTL_MS / 1000}`,
-            'X-Guardado':    String(ts)
-          }
-        });
-        ctx.waitUntil(cacheCompartida.put(claveCache, paraGuardar).catch(() => {}));
-      }
-      return conCache(corsResponse(body, 200, 'application/json', origin), 'MISS');
-
+      const res = corsResponse(MEM.body, 200, 'application/json', origin);
+      res.headers.set('X-Cache', estado);
+      if (MEM.fecha) res.headers.set('X-Catalogo-Fecha', new Date(MEM.fecha).toISOString());
+      return res;
     } catch (e) {
-      if (e && e.airtableStatus) {
-        return corsResponse(
-          JSON.stringify({ error: `Airtable ${e.airtableStatus}`, detail: e.detail }),
-          502, 'application/json', origin
-        );
-      }
-      return corsResponse(
-        JSON.stringify({ error: 'Error interno', detail: String(e && e.message).slice(0, 200) }),
-        500, 'application/json', origin
-      );
+      return corsResponse(JSON.stringify({ error: 'Error interno', detail: String(e && e.message).slice(0, 200) }),
+        500, 'application/json', origin);
     }
+  },
+
+  /* ── Cron: refresco desde Airtable cada 2 h ── */
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(refrescar(env, 'cron'));
   }
 };
 
-/* Caché del catálogo (por instancia del Worker) */
-const CACHE_TTL_MS = 30 * 1000;
-let CACHE    = { body: null, ts: 0 };
-let EN_CURSO = null;
+/* ============================================================
+   REFRESCO DESDE AIRTABLE
+   ============================================================ */
 
-/* Sirve la foto actual de un producto desde Airtable, guardada 1 día en la
-   caché de Cloudflare. Solo descarga de hosts de Airtable. */
-const HOSTS_FOTOS = /(^|\.)airtableusercontent\.com$|^dl\.airtable\.com$/i;
-const IMG_TTL_S   = 86400;
+/* Lee Airtable, guarda las fotos nuevas en KV y publica el catálogo.
+   Si Airtable falla, no toca la copia guardada. */
+async function refrescar(env, origen) {
+  const inicio = Date.now();
+  let registros;
+  try {
+    registros = await leerAirtable(env);
+  } catch (e) {
+    const msg = e && e.airtableStatus ? `Airtable ${e.airtableStatus}: ${e.detail}` : String(e && e.message);
+    await env.VANT_DATOS.put('estado', JSON.stringify({ ts: inicio, origen, ok: false, error: msg.slice(0, 300) }));
+    return { ok: false, error: msg };
+  }
 
+  /* Índice de fotos ya guardadas: { ID_Producto: idAdjunto } */
+  const indice = (await env.VANT_DATOS.get('imgs', 'json')) || {};
+  let descargadas = 0, pendientes = 0;
+  const productos = {};
+
+  for (const record of registros) {
+    const f  = record.fields || {};
+    const id = String(f.ID_Producto || '').trim();
+    if (!id || !/^[a-z0-9-]{1,40}$/i.test(id)) continue;
+    const clave = id.toLowerCase();
+
+    const adj = Array.isArray(f.Foto) && f.Foto[0] ? f.Foto[0] : null;
+    let fotoUrl = null;
+    if (adj) {
+      if (indice[clave] !== adj.id) {
+        /* Foto nueva o cambiada: descargar (con tope por paso) */
+        const src = (adj.thumbnails && adj.thumbnails.large && adj.thumbnails.large.url) || adj.url;
+        if (descargadas < MAX_FOTOS_POR_PASO && src && HOSTS_FOTOS.test(new URL(src).hostname)) {
+          try {
+            const r = await fetch(src);
+            if (r.ok) {
+              const tipo = r.headers.get('Content-Type') || 'image/png';
+              await env.VANT_DATOS.put(`img:${clave}`, await r.arrayBuffer(), { metadata: { att: adj.id, tipo } });
+              indice[clave] = adj.id;
+            }
+          } catch (_) {}
+          descargadas++;
+        } else {
+          pendientes++;
+        }
+      }
+      /* URL estable: con ?v si ya está guardada (caché larga), sin ella si aún no */
+      fotoUrl = indice[clave] === adj.id
+        ? `${WORKER_URL}/img/${clave}?v=${encodeURIComponent(adj.id)}`
+        : `${WORKER_URL}/img/${clave}`;
+    }
+
+    productos[id] = {
+      ID_Producto:      id,
+      Nombre:           f.Nombre || '',
+      Precio_Original:  Number(f.Precio_Original) || 0,
+      Precio_Oferta:    Number(f.Precio_Oferta)   || 0,
+      En_Oferta:        Boolean(f.En_Oferta),
+      Etiqueta_Oferta:  f.Etiqueta_Oferta || '',
+      Foto:             fotoUrl ? [{ id: adj.id, url: fotoUrl, thumbnails: { large: { url: fotoUrl } } }] : [],
+      Stock_Disponible: Number(f.Stock_Disponible) || 0,
+    };
+  }
+
+  const body = JSON.stringify(productos);
+  await env.VANT_DATOS.put('imgs', JSON.stringify(indice));
+  await env.VANT_DATOS.put('catalogo', body, { metadata: { ts: inicio, origen } });
+  MEM = { body, ts: Date.now(), fecha: inicio };
+  const res = { ts: inicio, origen, ok: true, productos: Object.keys(productos).length, fotosNuevas: descargadas, fotosPendientes: pendientes };
+  await env.VANT_DATOS.put('estado', JSON.stringify(res));
+  return res;
+}
+
+/* Lee todos los registros (2 peticiones para ~111 productos) */
+async function leerAirtable(env) {
+  if (!env.AIRTABLE_TOKEN) throw new Error('Falta AIRTABLE_TOKEN');
+  let todos = [], offset = null;
+  do {
+    const u = new URL(`https://api.airtable.com/v0/${AIRTABLE_BASE}/${encodeURIComponent(AIRTABLE_TABLE)}`);
+    u.searchParams.set('pageSize', '100');
+    if (offset) u.searchParams.set('offset', offset);
+    const res = await fetch(u.toString(), { headers: { Authorization: `Bearer ${env.AIRTABLE_TOKEN}` } });
+    if (!res.ok) {
+      const err = new Error('Airtable');
+      err.airtableStatus = res.status;
+      err.detail = (await res.text()).slice(0, 200);
+      throw err;
+    }
+    const data = await res.json();
+    todos = todos.concat(data.records || []);
+    offset = data.offset || null;
+  } while (offset);
+  return todos;
+}
+
+/* /refrescar?clave=… — para que el dueño publique cambios al momento */
+async function refrescoManual(url, env) {
+  const texto = (s, status = 200) => new Response(s, {
+    status, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
+  });
+  if (!env.REFRESH_KEY || url.searchParams.get('clave') !== env.REFRESH_KEY) return texto('No encontrado', 404);
+
+  const previo = await env.VANT_DATOS.get('estado', 'json');
+  if (previo && previo.ok && Date.now() - previo.ts < REFRESCO_MIN_MS) {
+    const min = Math.ceil((REFRESCO_MIN_MS - (Date.now() - previo.ts)) / 60000);
+    return texto(`Ya se actualizó hace poco. Vuelve a intentarlo en ${min} min.\n(Así no se gasta el límite mensual de Airtable.)`);
+  }
+  const r = await refrescar(env, 'manual');
+  if (!r.ok) return texto(`No se pudo leer Airtable. La web sigue mostrando la última copia guardada.\nDetalle: ${r.error}`, 502);
+  return texto(`Catálogo actualizado: ${r.productos} productos.` +
+    (r.fotosNuevas ? `\nFotos nuevas guardadas: ${r.fotosNuevas}.` : '') +
+    (r.fotosPendientes ? `\nFotos pendientes (se guardan en el siguiente refresco): ${r.fotosPendientes}.` : '') +
+    `\nLos cambios se ven en la web en 1-2 minutos.`);
+}
+
+/* ============================================================
+   FOTOS
+   ============================================================ */
 async function servirImagen(id, request, env, ctx) {
   const cache = caches.default;
-  const clave = new Request(new URL(`/img/${id}`, request.url).toString());
-  const guardada = await cache.match(clave);
-  if (guardada) return guardada;
+  const clave = new Request(request.url);
+  const enCache = await cache.match(clave);
+  if (enCache) return enCache;
 
-  if (!env.AIRTABLE_TOKEN) return new Response('No configurado', { status: 500 });
+  const { value, metadata } = await env.VANT_DATOS.getWithMetadata(`img:${id}`, 'arrayBuffer');
+  if (!value) return new Response('Not found', { status: 404, headers: { 'Cache-Control': 'public, max-age=300' } });
 
-  let body = (CACHE.body && Date.now() - CACHE.ts < CACHE_TTL_MS) ? CACHE.body : null;
-  if (!body) {
-    if (!EN_CURSO) EN_CURSO = cargarCatalogo(env).finally(() => { EN_CURSO = null; });
-    body = await EN_CURSO;
-    CACHE = { body, ts: Date.now() };
-  }
-
-  const p    = JSON.parse(body)[id];
-  const foto = p && Array.isArray(p.Foto) ? p.Foto[0] : null;
-  const src  = foto && ((foto.thumbnails && foto.thumbnails.large && foto.thumbnails.large.url) || foto.url);
-  if (!src || !HOSTS_FOTOS.test(new URL(src).hostname)) {
-    return new Response('Not found', { status: 404, headers: { 'Cache-Control': 'public, max-age=300' } });
-  }
-
-  const r = await fetch(src);
-  if (!r.ok) return new Response('Upstream error', { status: 502, headers: { 'Cache-Control': 'no-store' } });
-
-  const res = new Response(r.body, {
+  const versionada = new URL(request.url).searchParams.has('v');
+  const res = new Response(value, {
     headers: {
-      'Content-Type':                r.headers.get('Content-Type') || 'image/png',
-      'Cache-Control':               `public, max-age=${IMG_TTL_S}`,
+      'Content-Type':                (metadata && metadata.tipo) || 'image/png',
+      'Cache-Control':               versionada ? 'public, max-age=31536000, immutable' : 'public, max-age=86400',
       'Access-Control-Allow-Origin': '*',
       'X-Content-Type-Options':      'nosniff',
     }
@@ -214,65 +273,9 @@ async function servirImagen(id, request, env, ctx) {
   return res;
 }
 
-function conCache(res, estado) {
-  res.headers.set('X-Cache', estado);
-  return res;
-}
-
-/* Lee TODOS los registros de Airtable (con paginación) y devuelve el JSON
-   en el formato que espera la landing. Lanza un error si Airtable falla. */
-async function cargarCatalogo(env) {
-  let allRecords = [];
-  let offset     = null;
-
-  do {
-    const url = new URL(`https://api.airtable.com/v0/${AIRTABLE_BASE}/${encodeURIComponent(AIRTABLE_TABLE)}`);
-    url.searchParams.set('pageSize', '100');
-    if (offset) url.searchParams.set('offset', offset);
-
-    const res = await fetch(url.toString(), {
-      headers: { 'Authorization': `Bearer ${env.AIRTABLE_TOKEN}` }
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      const err = new Error('Airtable');
-      err.airtableStatus = res.status;
-      err.detail = errText.slice(0, 200);
-      throw err;
-    }
-
-    const data = await res.json();
-    allRecords = allRecords.concat(data.records || []);
-    offset     = data.offset || null;
-
-  } while (offset);
-
-  const productos = {};
-  for (const record of allRecords) {
-    const f  = record.fields || {};
-    const id = String(f.ID_Producto || '').trim();
-    if (!id) continue;
-
-    productos[id] = {
-      ID_Producto:      id,
-      Nombre:           f.Nombre           || '',
-      Precio_Original:  Number(f.Precio_Original) || 0,
-      Precio_Oferta:    Number(f.Precio_Oferta)   || 0,
-      En_Oferta:        Boolean(f.En_Oferta),
-      Etiqueta_Oferta:  f.Etiqueta_Oferta  || '',
-      Foto:             Array.isArray(f.Foto) ? f.Foto : [],
-      Stock_Disponible: Number(f.Stock_Disponible) || 0,
-    };
-  }
-
-  return JSON.stringify(productos);
-}
-
 /**
  * Construye una respuesta con cabeceras CORS SEGURAS.
  * Devuelve el origen validado — NUNCA el comodín '*'.
- * Añade Vary: Origin para evitar cache poisoning.
  */
 function corsResponse(body, status = 200, contentType = 'text/plain', origin = '') {
   const allowOrigin = isAllowedOrigin(origin) ? origin : ALLOWED_ORIGINS[0];

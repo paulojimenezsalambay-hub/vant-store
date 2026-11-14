@@ -8,6 +8,16 @@ compatibility_date = "2024-01-01"
 # El AIRTABLE_TOKEN se añade como Secret cifrado:
 # npx wrangler secret put AIRTABLE_TOKEN
 
+# Almacén persistente: catálogo ("catalogo") y fotos ("img:<ID_Producto>")
+[[kv_namespaces]]
+binding = "VANT_DATOS"
+id = "19ed6b1ef7a44f61bd3bf603091ca8d7"
+
+# Refresco desde Airtable cada 2 horas (plan gratis de Airtable: ~1.000
+# peticiones/mes; 12 refrescos/día × 2 páginas ≈ 720/mes)
+[triggers]
+crons = ["0 */2 * * *"]
+
 # Límite de peticiones por IP: 60 cada 60 segundos (period solo admite 10 o 60)
 [[ratelimits]]
 name = "LIMITADOR"
