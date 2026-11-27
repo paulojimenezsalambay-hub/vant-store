@@ -3120,8 +3120,8 @@ function bottleSVG(p){
     ${isWomen
       ? `<path d="M55 82 L145 82 Q155 86 155 100 L155 250 Q155 258 145 258 L55 258 Q45 258 45 250 L45 100 Q45 86 55 82 Z" fill="url(#${sid})"/>`
       : `<rect x="48" y="82" width="104" height="178" rx="3" fill="url(#${sid})"/>`}
-    <text x="100" y="176" text-anchor="middle" fill="${c.accent}" font-family="Bodoni Moda,serif" font-size="11" letter-spacing="2">${p.marca.toUpperCase().slice(0,18)}</text>
-    <text x="100" y="200" text-anchor="middle" fill="#ece6da" font-family="Bodoni Moda,serif" font-style="italic" font-size="${p.nombre.length>16?13:18}">${p.nombre.length>20?p.nombre.slice(0,18)+'…':p.nombre}</text>
+    <text x="100" y="176" text-anchor="middle" fill="${c.accent}" font-family="Bodoni Moda,serif" font-size="11" letter-spacing="2">${escapeHTML(p.marca.toUpperCase().slice(0,18))}</text>
+    <text x="100" y="200" text-anchor="middle" fill="#ece6da" font-family="Bodoni Moda,serif" font-style="italic" font-size="${p.nombre.length>16?13:18}">${escapeHTML(p.nombre.length>20?p.nombre.slice(0,18)+'…':p.nombre)}</text>
   </svg>`;
 }
 
@@ -3262,7 +3262,7 @@ function bottleHTML(p, eager){
   const loadAttr = eager ? 'eager' : 'lazy';
   return `<div class="bottle-host${cls}" data-slug="${p.slug}" style="position:relative;width:100%;height:100%;display:flex;align-items:center;justify-content:center">
     ${bottleSVG(p)}
-    <img class="prod-img" alt="${p.marca} ${p.nombre}"${srcAttr} loading="${loadAttr}"
+    <img class="prod-img" alt="${escapeHTML(p.marca + ' ' + p.nombre)}"${srcAttr} loading="${loadAttr}"
          style="position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:transparent;opacity:${initialOpacity};transition:opacity .4s ease">
   </div>`;
 }
@@ -3638,9 +3638,9 @@ function cardHTML(p){
     <button class="wish" aria-label="Favorito">♡</button>
     <div class="img-area">${bottleHTML(p)}</div>
     <div class="body">
-      <div class="brand-tag">${p.marca}</div>
-      <h3>${p.nombre}</h3>
-      <div class="meta">${p.tipo} · ${p.ml} · ${p.genero}</div>
+      <div class="brand-tag">${escapeHTML(p.marca)}</div>
+      <h3>${escapeHTML(p.nombre)}</h3>
+      <div class="meta">${escapeHTML(p.tipo)} · ${escapeHTML(p.ml)} · ${escapeHTML(p.genero)}</div>
       <div class="row">
         <div class="price-wrap">
           ${p.precioOld ? `<span class="price-old">${p.precioOld} $</span>` : ''}
@@ -4547,9 +4547,9 @@ function runSearch(q){
       <div class="info">
         <div class="brand">${highlight(p.marca, q)}</div>
         <div class="name">${highlight(p.nombre, q)}</div>
-        <div class="meta">${p.tipo} · ${p.ml} · ${p.genero} · ${highlight(p.familia, q)}</div>
+        <div class="meta">${escapeHTML(p.tipo)} · ${escapeHTML(p.ml)} · ${escapeHTML(p.genero)} · ${highlight(p.familia, q)}</div>
       </div>
-      <div class="price">${p.precio} $</div>
+      <div class="price">${escapeHTML(String(p.precio))} $</div>
     </button>
   `).join('');
   searchResults.querySelectorAll('.search-result').forEach(r => {
@@ -4730,8 +4730,9 @@ function _parsarProductoAirtable(ap){
     corto = corto.slice(marca.length).trim();
 
   return {
-    slug:    String(ap.ID_Producto || '').trim() || 'auto-' + _normName(raw).replace(/\s+/g,'-').slice(0,25),
-    atId:    String(ap.ID_Producto || '').trim() || undefined,
+    /* el identificador va en atributos y selectores: solo letras, números y guiones */
+    slug:    (String(ap.ID_Producto || '').trim() || 'auto-' + _normName(raw).replace(/\s+/g,'-').slice(0,25)).toLowerCase().replace(/[^a-z0-9-]/g, ''),
+    atId:    String(ap.ID_Producto || '').trim().toLowerCase().replace(/[^a-z0-9-]/g, '') || undefined,
     nombre:  (corto && corto.toUpperCase() !== marca.toUpperCase()) ? corto : raw,
     marca,
     tipo,
@@ -4845,7 +4846,7 @@ async function syncAirtableImages(){
       const prod = products.find(p => p.slug === slug);
       if(prod){
         /* ID de Airtable: lo usa el Schema.org para la foto estable del Worker */
-        if(ap.ID_Producto) prod.atId = String(ap.ID_Producto).trim();
+        if(ap.ID_Producto) prod.atId = String(ap.ID_Producto).trim().toLowerCase().replace(/[^a-z0-9-]/g, '');
         /* Familia desde DUPE si el producto tenía 'Oriental' por defecto */
         const familiaDetectada = _familiaFromDupe(ap.Nombre || '');
         if(familiaDetectada && prod.familia === 'Oriental'){
