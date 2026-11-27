@@ -1,0 +1,19 @@
+# Archivos internos del repositorio que Cloudflare Pages publicaría junto a la web.
+# Se redirigen a la portada para que no se puedan leer desde vant-store.com.
+/CLAUDE.md               /  301
+/AGENTS.md               /  301
+/README.md               /  301
+/SECURITY.md             /  301
+/INSTRUCCIONES.md        /  301
+/IMPLEMENTATION_GUIDE.md /  301
+/.gitignore              /  301
+/package.json            /  301
+/package-lock.json       /  301
+/build.js                /  301
+/watch-git.ps1           /  301
+/watch-products.ps1      /  301
+/AUTO%20GIT.bat          /  301
+/A%C3%91ADIR%20FOTOS.bat /  301
+/worker/*                /  301
+/n8n_workflows/*         /  301
+/prototipos/*            /  301

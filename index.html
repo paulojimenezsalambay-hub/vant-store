@@ -96,8 +96,8 @@
 <meta http-equiv="Content-Security-Policy" content="
   default-src 'self';
   script-src 'self' 'unsafe-inline' https://static.cloudflareinsights.com;
-  style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
-  font-src 'self' https://fonts.gstatic.com;
+  style-src 'self' 'unsafe-inline';
+  font-src 'self';
   img-src 'self' data: https:;
   connect-src 'self' https://vant-productos.paulojimenezsalambay.workers.dev https://dl.airtable.com https://v5.airtableusercontent.com https://cloudflareinsights.com;
   frame-src https://airtable.com;
@@ -112,9 +112,10 @@
 <!-- Preconexión al Worker del catálogo (fetch CORS → crossorigin) y al host de fotos de Airtable -->
 <link rel="preconnect" href="https://vant-productos.paulojimenezsalambay.workers.dev" crossorigin>
 <link rel="preconnect" href="https://v5.airtableusercontent.com">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Bodoni+Moda:ital,opsz,wght@0,6..96,400;0,6..96,500;0,6..96,600;1,6..96,400;1,6..96,500&family=Cormorant+Garamond:ital,wght@0,300;1,300;1,400&family=Outfit:wght@200;300;400;500;600&display=swap" rel="stylesheet">
+<!-- Fuentes servidas desde la propia web (sin Google Fonts: no se envía la IP del visitante a Google) -->
+<link rel="preload" href="assets/fonts/outfit-normal-200-latin.woff2?v=1" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/fonts/bodoni-moda-normal-400-latin.woff2?v=1" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="assets/fonts/fonts.css?v=1">
 
 <!-- Manifiesto de imágenes de producto (carga antes del script principal) -->
 <script src="assets/products/manifest.js"></script>
