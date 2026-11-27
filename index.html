@@ -3222,6 +3222,19 @@ if(localStorage.getItem('vant_cache_v') !== CACHE_VERSION){
   localStorage.setItem('vant_cache_v', CACHE_VERSION);
 }
 let lastWorkingUrl = loadURLMapSafe(KNOWN_URLS_KEY);
+/* Olvidar fotos locales cacheadas que ya no están en manifest.js
+   (p. ej. cuando se sustituye la foto de un producto por otra nueva) */
+(function(){
+  let cambio = false;
+  for(const [slug, url] of Object.entries(lastWorkingUrl)){
+    const lista = window.PRODUCT_IMAGES && window.PRODUCT_IMAGES[slug];
+    const m = /^assets\/products\/[^/]+\/([^?#]+)/.exec(String(url||''));
+    if(m && Array.isArray(lista) && lista.length && !lista.map(encodeURIComponent).includes(m[1])){
+      delete lastWorkingUrl[slug]; cambio = true;
+    }
+  }
+  if(cambio){ try { localStorage.setItem(KNOWN_URLS_KEY, JSON.stringify(lastWorkingUrl)); } catch(_){} }
+})();
 const knownImageSlugs = new Set(Object.keys(lastWorkingUrl));
 Object.keys(overrides).forEach(s => knownImageSlugs.add(s));
 

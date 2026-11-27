@@ -40,7 +40,7 @@ window.PRODUCT_IMAGES = {
   'libre':                ['libre.png'],
   'idole':                ['idole.png'],
   '212-vip-men':          ['212-vip-men.png'],
-  '1-million':            ['product.png'],
+  '1-million':            ['1-million-100ml.webp'],   /* frasco de 100 ml (antes product.png, que mostraba 50 ml) */
 
   /* ── Adidas (nombres con espacios — requieren declaración explícita) */
   'adidas-ice-dive':      ['adidas ice dive.png'],
