@@ -108,7 +108,7 @@
 <meta name="referrer" content="strict-origin-when-cross-origin">
 
 <!-- Precarga de la imagen principal (LCP): empieza a bajar antes de leer el CSS -->
-<link rel="preload" as="image" href="assets/hero-sauvage.webp?v=1" type="image/webp" fetchpriority="high">
+<link rel="preload" as="image" href="assets/hero-sauvage-poster.webp?v=4" type="image/webp" fetchpriority="high">
 <!-- Preconexión al Worker del catálogo (fetch CORS → crossorigin) y al host de fotos de Airtable -->
 <link rel="preconnect" href="https://vant-productos.paulojimenezsalambay.workers.dev" crossorigin>
 <link rel="preconnect" href="https://v5.airtableusercontent.com">
@@ -548,6 +548,13 @@ button { font: inherit; cursor: pointer; background: none; border: 0; color: inh
   filter: contrast(1.12) saturate(1.2) brightness(1.04);
   image-rendering: high-quality;
 }
+/* Vídeo del hero: nada de controles, botones ni barra (también en iOS/Safari) */
+.hero-video { pointer-events: none; background: #000; outline: none; }
+.hero-video::-webkit-media-controls,
+.hero-video::-webkit-media-controls-panel,
+.hero-video::-webkit-media-controls-play-button,
+.hero-video::-webkit-media-controls-start-playback-button,
+.hero-video::-webkit-media-controls-overlay-play-button { display: none !important; -webkit-appearance: none; opacity: 0 !important; }
 .hero-product::before {
   content: ''; position: absolute;
   left: 0; right: 0; top: -20px; bottom: 0;
@@ -2421,14 +2428,31 @@ img { max-width: 100%; height: auto; }
       </div>
     </div>
     <div class="hero-product hero-product--static reveal">
-      <img
-        src="assets/hero-sauvage.webp?v=1"
-        width="1254" height="1254"
-        fetchpriority="high"
-        decoding="async"
-        alt="Fragancia premium VANT Store"
-        class="hero-static-img"
-      />
+      <!-- Vídeo del hero: bucle mudo, sin controles. El póster se ve al instante
+           y también si el usuario pide menos movimiento (prefers-reduced-motion). -->
+      <video
+        class="hero-static-img hero-video"
+        width="1080" height="1080"
+        poster="assets/hero-sauvage-poster.webp?v=4"
+        autoplay muted loop playsinline
+        preload="auto"
+        disablepictureinpicture disableremoteplayback
+        controlslist="nodownload nofullscreen noremoteplayback noplaybackrate"
+        aria-label="Fragancia premium VANT Store"
+        tabindex="-1">
+        <source src="assets/hero-sauvage-loop.mp4?v=4" type="video/mp4">
+      </video>
+      <script>
+        (function(){
+          var v = document.currentScript.previousElementSibling;
+          if (!v || v.tagName !== 'VIDEO') return;
+          v.muted = true; v.controls = false;
+          if (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches) {
+            v.removeAttribute('autoplay'); v.pause(); return;
+          }
+          var p = v.play && v.play(); if (p && p.catch) p.catch(function(){});
+        })();
+      </script>
     </div>
   </div>
 </header>
